@@ -5,6 +5,7 @@ Common utilities for nanochat.
 import os
 import re
 import logging
+import urllib.error
 import urllib.request
 import torch
 import torch.distributed as dist
@@ -82,6 +83,10 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
     """
     Downloads a file from a URL to a local path in the base directory.
     Uses a lock file to prevent concurrent downloads among multiple ranks.
+
+    Raises:
+        urllib.error.URLError: If the download fails after retries.
+        OSError: If the file cannot be written to disk.
     """
     base_dir = get_base_dir()
     file_path = os.path.join(base_dir, filename)
@@ -98,14 +103,32 @@ def download_file_with_lock(url, filename, postprocess_fn=None):
         if os.path.exists(file_path):
             return file_path
 
-        # Download the content as bytes
-        print(f"Downloading {url}...")
-        with urllib.request.urlopen(url) as response:
-            content = response.read() # bytes
+        # Download the content as bytes with retry
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                print(f"Downloading {url}...")
+                with urllib.request.urlopen(url, timeout=30) as response:
+                    content = response.read() # bytes
+                break
+            except (urllib.error.URLError, OSError) as e:
+                if attempt == max_attempts:
+                    raise OSError(f"Failed to download {url} after {max_attempts} attempts: {e}") from e
+                import time
+                wait_time = 2 ** attempt
+                print(f"Download attempt {attempt}/{max_attempts} failed: {e}. Retrying in {wait_time}s...")
+                time.sleep(wait_time)
 
         # Write to local file
-        with open(file_path, 'wb') as f:
-            f.write(content)
+        temp_path = file_path + ".tmp"
+        try:
+            with open(temp_path, 'wb') as f:
+                f.write(content)
+            os.rename(temp_path, file_path)
+        except OSError:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
         print(f"Downloaded to {file_path}")
 
         # Run the postprocess function if provided
