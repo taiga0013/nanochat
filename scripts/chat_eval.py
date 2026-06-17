@@ -13,7 +13,7 @@ from functools import partial
 import torch
 import torch.distributed as dist
 
-from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type
+from nanochat.common import compute_init, compute_cleanup, get_dist_info, print0, autodetect_device_type, CHATCORE_ALL_TASKS, CHATCORE_BASELINE_ACCURACIES, compute_centered_mean
 from nanochat.checkpoint_manager import load_model
 from nanochat.engine import Engine
 
@@ -201,16 +201,7 @@ if __name__ == "__main__":
     engine = Engine(model, tokenizer)
 
     # Get the tasks to evaluate on
-    all_tasks = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval', 'SpellingBee']
-    baseline_accuracies = {
-        'ARC-Easy': 0.25, # multiple choice 1 of 4 => 25%
-        'ARC-Challenge': 0.25, # multiple choice 1 of 4 => 25%
-        'MMLU': 0.25, # multiple choice 1 of 4 => 25%
-        'GSM8K': 0.0, # open-ended => 0%
-        'HumanEval': 0.0, # open-ended => 0%
-        'SpellingBee': 0.0, # open-ended => 0%
-    }
-    task_names = all_tasks if args.task_name is None else args.task_name.split('|')
+    task_names = CHATCORE_ALL_TASKS if args.task_name is None else args.task_name.split('|')
 
     # Run all the task evaluations sequentially
     results = {}
@@ -230,17 +221,10 @@ if __name__ == "__main__":
 
     # Log to report
     from nanochat.report import get_report
-    all_tasks_were_evaluated = all(task_name in results for task_name in all_tasks)
-    # calculate the ChatCORE metric if we can (similar to CORE, it's the mean centered accuracy)
-    # this way, ChatCORE ranges from 0 (at random baseline) to 1 (peak performance)
+    all_tasks_were_evaluated = all(task_name in results for task_name in CHATCORE_ALL_TASKS)
     chatcore_metric_dict = {}
     if all_tasks_were_evaluated:
-        centered_mean = 0
-        for task_name, acc in results.items():
-            baseline_acc = baseline_accuracies.get(task_name, 0.0)
-            centered_acc = (acc - baseline_acc) / (1.0 - baseline_acc)
-            centered_mean += centered_acc
-        chatcore_metric = centered_mean / len(results)
+        chatcore_metric = compute_centered_mean(results)
         chatcore_metric_dict = {"ChatCORE metric": chatcore_metric}
     get_report().log(section="Chat evaluation " + args.source, data=[
         vars(args), # CLI args

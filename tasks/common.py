@@ -5,7 +5,24 @@ metadata and often also evaluation criteria.
 Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 """
 
+import re
 import random
+
+# Shared regex for extracting numerical answers after #### markers (used by GSM8K, SpellingBee, etc.)
+ANSWER_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
+
+def extract_answer(completion):
+    """
+    Extract the numerical answer after #### marker.
+    Follows official GSM8K code for normalization:
+    https://github.com/openai/grade-school-math/blob/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/dataset.py#L28
+    """
+    match = ANSWER_RE.search(completion)
+    if match:
+        match_str = match.group(1).strip()
+        match_str = match_str.replace(",", "")
+        return match_str
+    return None
 
 class Task:
     """
@@ -49,6 +66,26 @@ class Task:
 
     def evaluate(self, problem, completion):
         raise NotImplementedError
+
+    def evaluate_generative_answer(self, conversation, assistant_response):
+        """
+        Shared evaluation for generative tasks that use #### markers (GSM8K, SpellingBee, etc.).
+        Extracts numerical answers from both ground truth and prediction, then compares.
+        """
+        assert isinstance(assistant_response, str), "Assuming simple string response for now"
+        assistant_message = conversation['messages'][-1]
+        assert assistant_message['role'] == "assistant", "Last message must be from the Assistant"
+        assert isinstance(assistant_message['content'], list), "This is expected to be a list of parts"
+        last_text_part = assistant_message['content'][-1]['text']
+        ref_num = extract_answer(last_text_part)
+        pred_num = extract_answer(assistant_response)
+        is_correct = int(pred_num == ref_num)
+        return is_correct
+
+    def reward_from_evaluate(self, conversation, assistant_response):
+        """Shared reward for RL: calls evaluate and converts to float."""
+        is_correct = self.evaluate(conversation, assistant_response)
+        return float(is_correct)
 
 
 class TaskMixture(Task):

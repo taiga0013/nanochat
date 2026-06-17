@@ -212,6 +212,26 @@ def compute_cleanup():
     if is_ddp_initialized():
         dist.destroy_process_group()
 
+def get_device_helpers(device_type):
+    """Return (synchronize, get_max_memory, gpu_peak_flops) based on device type."""
+    synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
+    get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
+    if device_type == "cuda":
+        gpu_device_name = torch.cuda.get_device_name(0)
+        gpu_peak_flops = get_peak_flops(gpu_device_name)
+        print0(f"GPU: {gpu_device_name} | Peak FLOPS (BF16): {gpu_peak_flops:.2e}")
+    else:
+        gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/MPS
+    return synchronize, get_max_memory, gpu_peak_flops
+
+def init_wandb(run_name, project, master_process, user_config):
+    """Initialize wandb or DummyWandb based on run name and process rank."""
+    use_dummy = run_name == "dummy" or not master_process
+    if use_dummy:
+        return DummyWandb()
+    import wandb
+    return wandb.init(project=project, name=run_name, config=user_config)
+
 class DummyWandb:
     """Useful if we wish to not use wandb but have all the same signatures"""
     def __init__(self):
@@ -220,6 +240,75 @@ class DummyWandb:
         pass
     def finish(self):
         pass
+
+# ChatCORE evaluation constants and utilities
+CHATCORE_ALL_TASKS = ['ARC-Easy', 'ARC-Challenge', 'MMLU', 'GSM8K', 'HumanEval', 'SpellingBee']
+CHATCORE_BASELINE_ACCURACIES = {
+    'ARC-Easy': 0.25,       # multiple choice 1 of 4 => 25%
+    'ARC-Challenge': 0.25,  # multiple choice 1 of 4 => 25%
+    'MMLU': 0.25,           # multiple choice 1 of 4 => 25%
+    'GSM8K': 0.0,           # open-ended => 0%
+    'HumanEval': 0.0,       # open-ended => 0%
+    'SpellingBee': 0.0,     # open-ended => 0%
+}
+CHATCORE_CATEGORICAL_TASKS = {'ARC-Easy', 'ARC-Challenge', 'MMLU'}
+
+def compute_centered_mean(task_results, task_names=None, baseline_accuracies=None):
+    """Compute mean centered accuracy (ranges from 0=random to 1=perfect)."""
+    if baseline_accuracies is None:
+        baseline_accuracies = CHATCORE_BASELINE_ACCURACIES
+    if task_names is None:
+        task_names = list(task_results.keys())
+    return sum(
+        (task_results[t] - baseline_accuracies[t]) / (1.0 - baseline_accuracies[t])
+        for t in task_names
+    ) / len(task_names)
+
+def scaler_backward(scaler, loss):
+    """GradScaler-aware backward pass."""
+    if scaler is not None:
+        scaler.scale(loss).backward()
+    else:
+        loss.backward()
+
+def scaler_step(scaler, optimizer):
+    """GradScaler-aware optimizer step with DDP inf-reduction."""
+    if scaler is not None:
+        scaler.unscale_(optimizer)
+        if is_ddp_initialized():
+            for v in scaler._found_inf_per_device(optimizer).values():
+                dist.all_reduce(v, op=dist.ReduceOp.MAX)
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
+
+def manage_gc(step, is_first_step):
+    """Shared GC management to avoid ~500ms cycle-scan pauses during training."""
+    import gc
+    if is_first_step:
+        gc.collect()
+        gc.freeze()
+        gc.disable()
+    elif step % 5000 == 0:
+        gc.collect()
+
+def set_initial_lr_fraction(optimizer, init_lr_frac):
+    """Scale optimizer LRs by init_lr_frac and record as initial_lr."""
+    for group in optimizer.param_groups:
+        group["lr"] = group["lr"] * init_lr_frac
+        group["initial_lr"] = group["lr"]
+
+def compute_grad_accum(device_batch_size, max_seq_len, ddp_world_size, total_batch_size):
+    """Compute gradient accumulation steps and print token budget info."""
+    tokens_per_fwdbwd = device_batch_size * max_seq_len
+    world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size
+    assert total_batch_size % world_tokens_per_fwdbwd == 0
+    grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
+    print0(f"Tokens / micro-batch / rank: {device_batch_size} x {max_seq_len} = {tokens_per_fwdbwd:,}")
+    print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
+    print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
+    return grad_accum_steps
 
 # hardcoded BF16 peak flops for various GPUs
 # inspired by torchtitan: https://github.com/pytorch/torchtitan/blob/main/torchtitan/tools/utils.py
