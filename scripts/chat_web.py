@@ -227,9 +227,9 @@ app = FastAPI(lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 @app.get("/")
@@ -386,18 +386,12 @@ async def health():
 
 @app.get("/stats")
 async def stats():
-    """Get worker pool statistics."""
+    """Get worker pool statistics (utilization only, no sensitive internal details)."""
     worker_pool = app.state.worker_pool
     return {
         "total_workers": len(worker_pool.workers),
         "available_workers": worker_pool.available_workers.qsize(),
         "busy_workers": len(worker_pool.workers) - worker_pool.available_workers.qsize(),
-        "workers": [
-            {
-                "gpu_id": w.gpu_id,
-                "device": str(w.device)
-            } for w in worker_pool.workers
-        ]
     }
 
 if __name__ == "__main__":

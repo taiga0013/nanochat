@@ -13,7 +13,11 @@ import psutil
 import torch
 
 def run_command(cmd):
-    """Run a shell command and return output, or None if it fails."""
+    """Run a shell command and return output, or None if it fails.
+
+    SECURITY NOTE: Only call with hardcoded/trusted command strings.
+    This function uses shell=True and must never receive user-controlled input.
+    """
     try:
         result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
         # Return stdout if we got output (even if some files in xargs failed)
@@ -22,7 +26,7 @@ def run_command(cmd):
         if result.returncode == 0:
             return ""
         return None
-    except:
+    except Exception:
         return None
 
 def get_git_info():
